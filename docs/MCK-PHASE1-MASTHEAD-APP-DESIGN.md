@@ -116,6 +116,47 @@ load-bearing for AppDB, not just for database images.
 Confirmed present in the hub account (us-east-1, us-west-2); verify per production region before
 the rollout PRs.
 
+### 2.6 `operatorLabels` — resolved, plus a pre-cutover hazard
+
+The Phase 1 `operatorLabels` question is answered by `K8S-OBJECT-IMPACT-MATRIX.md` §3c and
+TDR-v2 §1.3, with three corrections from checking live state.
+
+**(a) The v0.9.3 NetworkPolicy fix is not deployed, and is not on master.**
+`origin/master` has `mongodb-opsmanager` at **0.9.2**. Version 0.9.3 — which makes the operator
+pod selector values-driven — exists only on the unmerged MCK branches (commit `f3b921a4`, the same
+commit that adds the MCK wrapper chart). braze-deployments pins the app to **0.8.0** globally, with
+no per-environment overrides.
+
+The TDR-v2 pre-flight checklist item *"`mongodb-opsmanager` chart v0.9.3 is deployed (NetworkPolicy
+fix)"* is therefore **unmet**. v0.9.3 ships as part of this work, not as a completed prerequisite.
+
+**(b) HAZARD: the v0.9.3 default is MCK-forward, and nothing overrides it.**
+
+```yaml
+# charts/mongodb-opsmanager/values.yaml (0.9.3)
+operatorLabels:
+  name: mongodb-kubernetes-operator
+  instance: mongodb-kubernetes-operator
+```
+
+No values file in braze-deployments overrides `operatorLabels`. So bumping `mongodb-opsmanager`
+from 0.8.0 to 0.9.3 **before** the MCK cutover would immediately point the NetworkPolicy at MCK
+operator labels while **MEKO is still the live operator** — MEKO loses port 8080 ingress to
+Ops Manager and every reconcile in that region fails. A routine-looking chart bump becomes a
+regional outage.
+
+Guard: pin `operatorLabels` to MEKO values explicitly in the per-environment values files until
+each region cuts over, then flip forward as Phase 1 step E. Relying on a default that is correct
+only *after* a future migration is the failure mode to avoid.
+
+**(c) Only 1 of 3 NetworkPolicies uses `operatorLabels`, not 3.**
+`K8S-OBJECT-IMPACT-MATRIX.md` §3a marks `mdb-opsmgr-svc`, `mdb-opsmgr-appdb`, and
+`mdb-opsmgr-backup-daemon` as all requiring the selector update. In
+`templates/networkpolicy.yaml`, `operatorLabels` appears only twice — both inside the `-svc`
+policy's single `podSelector`. The other two select Ops Manager's own components
+(`app: mdb-opsmgr-db-svc`, `app: mdb-opsmgr-svc`), not operator pods. The cutover surface is one
+policy. §3a of the impact matrix should be corrected.
+
 ---
 
 ## 3. Approach
@@ -260,6 +301,7 @@ Note: branch `feat/mck-1.9.0-migration` is local-only. Remote branches
 | MEKO's `initAppDb`/`appDb` copied into MCK values | Medium | Silently ignored -> AppDB falls back to public quay.io. Called out explicitly in the PR description so reviewers diffing against MEKO do not think they were dropped by mistake. |
 | `mongodb-enterprise-server` missing from a spoke ECR | Low | Pre-flight check per region before rollout PRs. |
 | Production values land before production is validated | Low | No `config/` overlay means no deployable version. |
+| **`mongodb-opsmanager` bumped to 0.9.3 before MCK cutover** | **High** | Its MCK-forward `operatorLabels` default would cut live MEKO off from Ops Manager port 8080 → all reconciles fail in that region. Pin `operatorLabels` to MEKO values per environment until cutover. See 2.6(b). |
 
 ---
 
@@ -267,7 +309,9 @@ Note: branch `feat/mck-1.9.0-migration` is local-only. Remote branches
 
 - Confirm `quay/mongodb/mongodb-enterprise-server` exists in all five production spoke ECRs.
 - File the follow-up ticket for the hub us-east-1 ECR gap.
-- Confirm whether the OpsManager `operatorLabels.name` NetworkPolicy change needs to ship in
-  lockstep with the MCK install (three NetworkPolicies reference operator pod labels). The MCK
-  wrapper ships its own renamed NetworkPolicy; the interaction with the `mongodb-opsmanager` app's
-  policies still needs verification before cutover.
+- Correct `K8S-OBJECT-IMPACT-MATRIX.md` §3a: one NetworkPolicy uses `operatorLabels`, not three
+  (see 2.6c).
+- Decide where the MEKO `operatorLabels` pin lives — per-environment values in braze-deployments
+  (preferred) or a chart default change (see 2.6b).
+
+`operatorLabels` lockstep is otherwise **resolved** — see 2.6.

@@ -179,6 +179,10 @@ Mirrors `mongodb-enterprise-operator/app.yaml` exactly, changing only the chart 
 - Same 7 targets: test, development, production-id-01, production-aus-01, production-us-east-10,
   production-jp-01, production-kr-01
 
+Note: the ap-southeast-2 target is named `production-aus-01` while its watched namespace is
+`mongodb-au01`. This mismatch is inherited from the MEKO app and is reproduced deliberately —
+do not "correct" either name.
+
 ---
 
 ## 6. Values files
@@ -187,7 +191,7 @@ Top-level subchart key is **`mongodb-kubernetes:`** (MEKO used `enterprise-opera
 
 | Environment | `watchNamespace` | ECR account |
 |---|---|---|
-| test / us-west-2 | `*` (wrapper default) | 585170621372 (hub, us-west-2) |
+| test / us-west-2 | not set — inherits wrapper default `*` | 585170621372 (hub, us-west-2) |
 | development / us-east-1 | `mongodb,mongodb-us01` | 585170621372 (hub, us-east-1) |
 | production / us-east-1 | `mongodb,mongodb-us10` | 296062576336 |
 | production / ap-northeast-1 | `mongodb,mongodb-jp01` | 411960113580 |

@@ -842,6 +842,42 @@ value is "unset".
 
 ---
 
+### Gotcha 11: OpsManager NetworkPolicy operator selector — no more `operatorLabels` flip
+
+**What it was:** the `mongodb-opsmanager` NetworkPolicy that admits the operator to OpsManager on
+port 8080 selected the operator pod by `app.kubernetes.io/{instance,name}` = the operator's name
+(`mongodb-enterprise-operator` vs `mongodb-kubernetes-operator`). Because that value changes at the
+MEKO→MCK swap, it had to be flipped **in lockstep** with the cutover. Getting it wrong (wrong value,
+or flipped before the operator that matches it is running) cuts the live operator off from
+OpsManager and fails every reconcile in that region — an outage-class coordination hazard.
+
+**Permanent fix (shipped, verified on test-003 2026-07-22):** gate the selector on the stable
+`app.kubernetes.io/component: controller` label instead:
+
+```yaml
+# charts/mongodb-opsmanager/templates/networkpolicy.yaml (operator ingress on 8080)
+podSelector:
+  matchLabels:
+    app.kubernetes.io/component: controller
+```
+
+Both MEKO and MCK operators carry `component: controller`, and no other pod in the `mongodb`
+namespace uses it (verified). So the NetworkPolicy admits whichever operator is running with **no
+change at cutover** — the `operatorLabels` value is gone (removed as dead config). There is no
+longer a "step E" to flip.
+
+**Status of the two cutover automations (both shipped):**
+
+| Old manual step | Eliminated by | Verified |
+|---|---|---|
+| Delete + recreate AppDB/backup-daemon StatefulSets on every OM chart bump | `excludeChartVersionLabel` (Gotcha 8) | OM bump rc6→rc7 updated both StatefulSets in place, same UID, pods undisturbed |
+| Flip `operatorLabels` in lockstep with the operator swap | stable `component: controller` NP selector (this gotcha) | NP admits the operator with no value to flip |
+
+The only remaining manual cutover step is the StorageClass ownership transfer (Gotcha 9), kept
+manual by choice because it is metadata-only and fails safe (a deploy error, never data loss).
+
+---
+
 ## Rollback
 
 If MCK causes issues during coexistence:

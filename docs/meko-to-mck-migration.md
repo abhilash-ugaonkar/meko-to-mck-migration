@@ -683,6 +683,100 @@ kubectl delete statefulset mdb-opsmgr-backup-daemon -n mongodb
 # MCK will recreate it immediately with the correct spec
 ```
 
+**UPDATE — 1.9.1 test-003 PoC (2026-07-21): this also affects the AppDB StatefulSet.**
+
+During the MCK **1.9.1** cutover on test-003, the **same immutable-spec error appeared on the
+Application Database StatefulSet `mdb-opsmgr-db`**, not just the backup daemon:
+```
+StatefulSet.apps "mdb-opsmgr-db" is invalid: spec: Forbidden: updates to statefulset
+spec for fields other than 'replicas', 'ordinals', 'template', ... are forbidden
+```
+OpsManager CR showed `AppDB=Failed` while the OpsManager app itself stayed `Running`. The AppDB
+agents reached goal state (automation config deployed) — the **data is healthy**; only the
+Kubernetes StatefulSet object is stuck.
+
+Key differences from the backup-daemon case:
+
+- **The sharded-cluster StatefulSets (`srb-test-0/-config/-mongos`) are NOT affected.** MCK
+  updates only their pod `template` (the image prefix `mongodb-enterprise-*` →
+  `mongodb-kubernetes-*`), which is a mutable field, so they roll in place cleanly. Only the
+  OpsManager-side StatefulSets (backup daemon **and AppDB**) regenerate a structurally different
+  spec. Do **not** expect to recreate the data-cluster StatefulSets.
+- **The AppDB is a live 3-member replica set backing OpsManager**, so use `--cascade=orphan` — a
+  plain delete (as written for the backup daemon above) would drop all three AppDB pods at once.
+  Orphan-delete removes only the StatefulSet object and leaves the pods serving:
+  ```bash
+  kubectl delete statefulset mdb-opsmgr-db -n mongodb --cascade=orphan
+  # MCK recreates the StatefulSet; watch that it adopts the running pods rather than
+  # rolling them. The pods carry label controller=mongodb-enterprise-operator, so verify
+  # the recreated StatefulSet's selector before assuming zero-restart adoption.
+  ```
+- This did **not** surface in the 1.8.0 pilot documented above — it is either 1.9.x-specific or
+  was not previously exercised on an AppDB carrying MEKO-created pods. Treat the AppDB STS recreate
+  as a required cutover step for every environment until proven otherwise.
+
+**Verified outcome (test-003, 2026-07-21):** the orphan-delete recreate works cleanly. MCK
+recreated `mdb-opsmgr-db` immediately, keeping the existing selector
+(`controller=mongodb-enterprise-operator`), so it **adopted the running pods rather than
+replacing them** — then rolled them one at a time onto the MCK agent image
+(`mongodb-agent:108.0.12.8846-1`). AppDB returned to `Running`. The recreate sidesteps the
+immutability constraint because MCK *creates* a fresh StatefulSet instead of *updating* the
+immutable field.
+
+**Both OpsManager-side StatefulSets need this, discovered sequentially.** MCK reconciles the AppDB
+first; once the AppDB StatefulSet is recreated and healthy, it proceeds to the backup daemon and
+raises the identical error on `mdb-opsmgr-backup-daemon`. Apply the same orphan-delete there
+(`--cascade=orphan` also works and avoids interrupting the running daemon):
+```bash
+kubectl delete statefulset mdb-opsmgr-backup-daemon -n mongodb --cascade=orphan
+```
+Order at cutover: recreate AppDB STS → wait for `AppDB=Running` → recreate backup daemon STS. The
+`Backup=Pending` "Oplog Store configuration is required" message afterward is the pre-existing
+backup-not-configured state on test-003, not a migration failure.
+
+**Full test-003 end state:** sharded cluster `srb-test`, AppDB, and OpsManager all `Running` under
+MCK 1.9.1; sharded-cluster pods on `mongodb-kubernetes-database:1.9.1`; MEKO scaled to 0.
+
+#### Root cause and PERMANENT FIX (do this — it retires the orphan-delete entirely)
+
+The orphan-delete above is a *workaround*. The actual root cause is a Braze **chart** defect, and it
+has a permanent fix that makes future OM chart bumps seamless with **no StatefulSet deletes at all**.
+
+**Root cause (verified on test-003):** the `mongodb-opsmanager` chart stamped version-bearing labels
+onto the `MongoDBOpsManager` CR:
+```
+helm.sh/chart: mongodb-opsmanager-<version>
+app.kubernetes.io/version: <appVersion>
+```
+The operator copies the CR's labels onto the AppDB and backup-daemon StatefulSets'
+`volumeClaimTemplates` (VCT). VCT is **immutable**. So every time the chart version changed, the
+`helm.sh/chart` value changed, the operator could not update the immutable VCT, and the only escape
+was delete + recreate.
+
+**Why the sharded data cluster never hit this:** the `mongodb-platform-clusters` chart already
+excludes these labels from its MongoDB CR via an `excludeChartVersionLabel` flag (see its
+`_helpers.tpl`, which carries a comment describing this exact problem). The `mongodb-opsmanager`
+chart simply never received the same treatment.
+
+**The fix (ported from `mongodb-platform-clusters`):**
+1. In `charts/mongodb-opsmanager/templates/_helpers.tpl`, gate the two version labels behind
+   `{{- if not .excludeChartVersionLabel -}}` in the `mongodb-opsmanager.labels` helper.
+2. In `charts/mongodb-opsmanager/templates/opsmanager.yaml`, pass `excludeChartVersionLabel true`
+   on the `MongoDBOpsManager` CR's label block **only** (leave the NetworkPolicy / PDB / Secret /
+   Ingress call sites unchanged — they keep the labels).
+
+**No functional impact:** nothing selects on `helm.sh/chart` or `app.kubernetes.io/version` (verified
+across every selector in the chart); they are informational, and the running AppDB pods do not even
+carry `helm.sh/chart`. NetworkPolicies keep their labels.
+
+**One-time rollout cost:** deploying the fix itself *removes* the label from the CR, which the
+operator then tries to remove from the existing VCT — still an immutable change. So the first deploy
+carrying the fix needs one final orphan-delete recreate of the AppDB + backup-daemon StatefulSets.
+After that the CR and both VCTs carry no version label, so **every subsequent OM chart bump updates
+in place with zero deletes**. Verified on test-003 (2026-07-21): after the fix + final recreate, the
+OM CR and both VCTs show `helm.sh/chart: []`, AppDB returned to `Running`, and pods were adopted
+without restart.
+
 ---
 
 ### Gotcha 9: StorageClass Ownership Must Be Manually Transferred After MEKO Uninstall
@@ -707,6 +801,44 @@ kubectl get storageclass mongodb-gp3-xfs -o yaml | grep -A2 "meta.helm.sh"
 
 # 4. Set createStorageClasses: true in env values and redeploy MCK
 ```
+
+---
+
+### Gotcha 10: `watchedResources` must include `mongodbsearch` on MCK 1.9.x
+
+**What happened (1.9.1 test-003 PoC, 2026-07-21):** the Braze MCK wrapper scoped the operator's
+watched resources down to `mongodb, opsmanagers, mongodbusers` (to avoid watching Community /
+Search / VoyageAI, which Braze does not use). Every MongoDB reconcile then failed:
+```
+srb-test  Failed
+message: "Failed to list MongoDBSearch resources:
+          Index with name field:mdbsearch-for-mongodbresourceref-index does not exist"
+```
+
+**Why:** in MCK 1.9.x the **MongoDB controller itself** lists `MongoDBSearch` resources (to resolve
+cross-references from search resources back to their MongoDB). That list uses a field index that is
+only registered when `mongodbsearch` is in the operator's watch set. Scoping `mongodbsearch` out
+leaves the index unregistered, so the core MongoDB reconcile fails before it does any work —
+`mongodbsearch` is a hard dependency of the MongoDB controller, not an optional feature.
+
+**Fix:** do **not** override `watchedResources`; use the subchart default
+(`mongodb, opsmanagers, mongodbusers, mongodbcommunity, mongodbsearch, voyageais`). Watching
+`mongodbcommunity` is harmless as long as no `MongoDBCommunity` CR exists and the sample TLS
+template stays gated off (`community.resource.tls.enabled: false`, the default).
+
+```yaml
+# charts/mongodb-k8s-controller/values.yaml
+mongodb-kubernetes:
+  operator:
+    # watchedResources intentionally NOT set - subchart default is required.
+    watchNamespace: "mongodb,mongodb-<env>"
+```
+
+**Note on the wrapper's old top-level key:** a `watchedResources:` key at the *top* level of the
+wrapper values (outside the `mongodb-kubernetes:` block) is silently ignored — Helm only passes
+values nested under the subchart name to the subchart. It neither scopes nor breaks anything; it is
+simply dead config. The real key is `mongodb-kubernetes.operator.watchedResources`, and the safe
+value is "unset".
 
 ---
 

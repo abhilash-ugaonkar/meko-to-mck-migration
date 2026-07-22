@@ -737,6 +737,46 @@ backup-not-configured state on test-003, not a migration failure.
 **Full test-003 end state:** sharded cluster `srb-test`, AppDB, and OpsManager all `Running` under
 MCK 1.9.1; sharded-cluster pods on `mongodb-kubernetes-database:1.9.1`; MEKO scaled to 0.
 
+#### Root cause and PERMANENT FIX (do this — it retires the orphan-delete entirely)
+
+The orphan-delete above is a *workaround*. The actual root cause is a Braze **chart** defect, and it
+has a permanent fix that makes future OM chart bumps seamless with **no StatefulSet deletes at all**.
+
+**Root cause (verified on test-003):** the `mongodb-opsmanager` chart stamped version-bearing labels
+onto the `MongoDBOpsManager` CR:
+```
+helm.sh/chart: mongodb-opsmanager-<version>
+app.kubernetes.io/version: <appVersion>
+```
+The operator copies the CR's labels onto the AppDB and backup-daemon StatefulSets'
+`volumeClaimTemplates` (VCT). VCT is **immutable**. So every time the chart version changed, the
+`helm.sh/chart` value changed, the operator could not update the immutable VCT, and the only escape
+was delete + recreate.
+
+**Why the sharded data cluster never hit this:** the `mongodb-platform-clusters` chart already
+excludes these labels from its MongoDB CR via an `excludeChartVersionLabel` flag (see its
+`_helpers.tpl`, which carries a comment describing this exact problem). The `mongodb-opsmanager`
+chart simply never received the same treatment.
+
+**The fix (ported from `mongodb-platform-clusters`):**
+1. In `charts/mongodb-opsmanager/templates/_helpers.tpl`, gate the two version labels behind
+   `{{- if not .excludeChartVersionLabel -}}` in the `mongodb-opsmanager.labels` helper.
+2. In `charts/mongodb-opsmanager/templates/opsmanager.yaml`, pass `excludeChartVersionLabel true`
+   on the `MongoDBOpsManager` CR's label block **only** (leave the NetworkPolicy / PDB / Secret /
+   Ingress call sites unchanged — they keep the labels).
+
+**No functional impact:** nothing selects on `helm.sh/chart` or `app.kubernetes.io/version` (verified
+across every selector in the chart); they are informational, and the running AppDB pods do not even
+carry `helm.sh/chart`. NetworkPolicies keep their labels.
+
+**One-time rollout cost:** deploying the fix itself *removes* the label from the CR, which the
+operator then tries to remove from the existing VCT — still an immutable change. So the first deploy
+carrying the fix needs one final orphan-delete recreate of the AppDB + backup-daemon StatefulSets.
+After that the CR and both VCTs carry no version label, so **every subsequent OM chart bump updates
+in place with zero deletes**. Verified on test-003 (2026-07-21): after the fix + final recreate, the
+OM CR and both VCTs show `helm.sh/chart: []`, AppDB returned to `Running`, and pods were adopted
+without restart.
+
 ---
 
 ### Gotcha 9: StorageClass Ownership Must Be Manually Transferred After MEKO Uninstall

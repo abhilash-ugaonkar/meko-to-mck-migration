@@ -315,3 +315,50 @@ Note: branch `feat/mck-1.9.0-migration` is local-only. Remote branches
   (preferred) or a chart default change (see 2.6b).
 
 `operatorLabels` lockstep is otherwise **resolved** — see 2.6.
+
+---
+
+## 12. PoC Results — test-003 cutover executed (2026-07-21)
+
+The full MEKO→MCK cutover was executed on test-003 with MCK **1.9.1**. It succeeded. The sharded
+data cluster migrated with **zero manual intervention**; all manual steps were on the OpsManager
+side and every one traced to a Braze-wrapper defect with a fix, not to MCK.
+
+### Sequence run
+
+1. Scale MEKO to 0.
+2. Deploy `mongodb-opsmanager` 0.9.3-rc with `operatorLabels` flipped to MCK (NetworkPolicy admits
+   MCK operator on port 8080). No-op diff except the label.
+3. Install MCK (`0.2.0-rc`, `createStorageClasses: false`).
+4. MCK reconciled: `srb-test` rolled StatefulSet-by-StatefulSet onto
+   `mongodb-kubernetes-database:1.9.1`, PVCs preserved.
+
+### Outcome
+
+| Component | Result |
+|---|---|
+| `srb-test` sharded cluster | Running under MCK; in-place image roll, **no deletes** |
+| AppDB, backup daemon | Required StatefulSet recreate (see below); then Running |
+| OpsManager app | Running throughout |
+| Data | Preserved (all PVCs/EBS untouched) |
+
+### Findings (all captured in the runbook gotchas)
+
+1. **`watchedResources` must not be scoped** on 1.9.x — the MongoDB reconciler needs
+   `mongodbsearch`. Reverted to subchart default. (Runbook Gotcha 10.)
+2. **AppDB + backup-daemon StatefulSet immutable error** — root cause is the `mongodb-opsmanager`
+   chart stamping version-bearing labels onto the CR, which propagate to the immutable
+   `volumeClaimTemplates`. Permanent fix ported from `mongodb-platform-clusters`
+   (`excludeChartVersionLabel`); the sharded-cluster chart already had it, which is why the data
+   cluster migrated cleanly. (Runbook Gotcha 8.)
+
+### What remains wrapper-induced friction (design work, not MCK limitations)
+
+- **StorageClass ownership** — both operator wrappers Helm-manage the same cluster-scoped
+  `mongodb-gp3-xfs`. Recommend extracting it to a dedicated infra chart / Terraform so neither
+  operator owns it.
+- **NetworkPolicy `operatorLabels`** — the OM NetworkPolicy gates on the operator's pod-name label,
+  which changes at cutover. Recommend gating on a stable label or namespace so no flip is needed.
+
+The official MongoDB migration guide (`/tutorial/migrate-to-mck/`) requires none of these steps —
+they are entirely artifacts of the Braze Helm-wrapper owning/renaming resources MCK leaves alone.

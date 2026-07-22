@@ -715,6 +715,28 @@ Key differences from the backup-daemon case:
   was not previously exercised on an AppDB carrying MEKO-created pods. Treat the AppDB STS recreate
   as a required cutover step for every environment until proven otherwise.
 
+**Verified outcome (test-003, 2026-07-21):** the orphan-delete recreate works cleanly. MCK
+recreated `mdb-opsmgr-db` immediately, keeping the existing selector
+(`controller=mongodb-enterprise-operator`), so it **adopted the running pods rather than
+replacing them** — then rolled them one at a time onto the MCK agent image
+(`mongodb-agent:108.0.12.8846-1`). AppDB returned to `Running`. The recreate sidesteps the
+immutability constraint because MCK *creates* a fresh StatefulSet instead of *updating* the
+immutable field.
+
+**Both OpsManager-side StatefulSets need this, discovered sequentially.** MCK reconciles the AppDB
+first; once the AppDB StatefulSet is recreated and healthy, it proceeds to the backup daemon and
+raises the identical error on `mdb-opsmgr-backup-daemon`. Apply the same orphan-delete there
+(`--cascade=orphan` also works and avoids interrupting the running daemon):
+```bash
+kubectl delete statefulset mdb-opsmgr-backup-daemon -n mongodb --cascade=orphan
+```
+Order at cutover: recreate AppDB STS → wait for `AppDB=Running` → recreate backup daemon STS. The
+`Backup=Pending` "Oplog Store configuration is required" message afterward is the pre-existing
+backup-not-configured state on test-003, not a migration failure.
+
+**Full test-003 end state:** sharded cluster `srb-test`, AppDB, and OpsManager all `Running` under
+MCK 1.9.1; sharded-cluster pods on `mongodb-kubernetes-database:1.9.1`; MEKO scaled to 0.
+
 ---
 
 ### Gotcha 9: StorageClass Ownership Must Be Manually Transferred After MEKO Uninstall

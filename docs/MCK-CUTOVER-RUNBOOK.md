@@ -487,3 +487,52 @@ never exercised. The schema is shared so it should work, but it is unproven.
    a 1.9.x → 2.x upgrade will hit this.
 2. **`mongodb-opsmanager` 0.9.4** — `appVersion` is stale at `7.0.14` while every environment runs
    Ops Manager `7.0.23`; bundle with the missing `CHANGELOG.md`.
+
+---
+
+## Automated validation — `scripts/mck-validate.sh`
+
+Read-only. Never mutates the cluster. Run the matching step before and after each stage; with
+`--jira` the markdown report is posted as a comment on that region's sub-task.
+
+```bash
+./scripts/mck-validate.sh --context <kube-ctx> --ns-extra mongodb-<env> \
+                          --step <step> [--jira MONGO-####]
+```
+
+| Step | When | What it proves |
+|---|---|---|
+| `pre-step0` | before OM 0.9.3 | MEKO 1.33, CR still on 0.8.0, VCTs carry the version labels, everything healthy. **Saves the baseline.** |
+| `post-step0` | after 0.9.3 + orphan-deletes | version labels gone from CR *and* both VCTs, NP selector no longer MEKO-specific, **StatefulSet UIDs changed**, **pod UIDs unchanged** (adopted) |
+| `pre-cutover` | before STEP A | STEP 0 actually done, NP admits MCK, MCK not yet installed, lists MEKO-owned StorageClasses. **Saves the baseline.** |
+| `post-cutover` | after STEP C/D | MCK sole operator, 4 CRDs present, images flipped, **OM StatefulSet UIDs unchanged** (no surgery needed), webhook wired to MCK, no NEW MongoDBUser failures |
+| `post-uninstall` | after STEP F | MEKO release gone, `resource-policy: keep` resources retained, CRDs survive |
+| `final` | after STEP G/H | every `mongodb-gp3*` StorageClass owned by `mongodb-k8s-controller` and present in the release manifest |
+
+Exit code is non-zero if any check fails, so it can gate a pipeline.
+
+**Two checks worth calling out**, because both encode mistakes made during the olaf run:
+
+- `post-cutover` asserts the OM StatefulSet UIDs are **unchanged**, while `post-step0` asserts they
+  **changed**. The test inverts between the two stages — each is the wrong assertion for the other.
+- The webhook check compares the Service selector and endpoint IP against the operator pod IP. It
+  deliberately does **not** look for a Helm release annotation: the
+  `ValidatingWebhookConfiguration` is created by the operator at runtime and is not Helm-owned, so
+  an ownership check always reads as a false failure.
+
+### Verifying MCK is genuinely reconciling
+
+Deleting a mongod pod does **not** test MCK — the StatefulSet controller recreates it. Annotating a
+CR does **not** either: MCK uses `GenerationChangedPredicate`, so metadata-only edits are correctly
+ignored (annotations do not bump `metadata.generation`).
+
+The valid test is to restart the operator, which forces a full list-and-reconcile of every watched
+resource:
+
+```bash
+kubectl delete pod -n mongodb -l app.kubernetes.io/name=mongodb-kubernetes-operator
+```
+
+Expect, within ~60s: reconcile activity for every ShardedCluster, the AppDB, OpsManager and all
+MongoDBUsers; shard topology echoed back into status; and zero error-level lines. Verified on olaf —
+the operator returned in 8s and re-adopted all resources with the data plane untouched.

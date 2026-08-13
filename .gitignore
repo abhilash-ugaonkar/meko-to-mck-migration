@@ -1,0 +1,3 @@
+
+# Per-run cluster snapshots written by scripts/mck-validate.sh --step pre-*
+scripts/.mck-baselines/
